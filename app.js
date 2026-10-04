@@ -97,6 +97,8 @@ function restore(snap) {
   const fsRange = document.getElementById("frame-size-range");
   const fsVal = document.getElementById("frame-size-val");
   if (fsRange) { fsRange.value = state.frameSize; fsVal.textContent = state.frameSize; }
+  // undo/redo replaces image objects; re-base an open size slider on them
+  if (sizeBase) resetSizeSlider();
   render();
 }
 function pushHistory() {
@@ -433,10 +435,56 @@ function loadImageFromSrc(src) {
   });
 }
 
-async function addImageFile(file, dropClient) {
-  if (!file.type.startsWith("image/")) return;
+// HEIC/HEIF often arrives with an empty MIME type on Windows, so check the extension too
+function isHeic(file) {
+  return /^image\/hei[cf]/i.test(file.type) || /\.hei[cf]$/i.test(file.name || "");
+}
+function isImageFile(file) {
+  return file.type.startsWith("image/") || isHeic(file);
+}
+
+// Only Safari decodes HEIC natively; elsewhere load heic2any on first use.
+const HEIC2ANY_SRC = "https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js";
+let heic2anyPromise = null;
+function loadHeic2any() {
+  if (!heic2anyPromise) {
+    heic2anyPromise = new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = HEIC2ANY_SRC;
+      s.onload = () => resolve(window.heic2any);
+      s.onerror = () => { heic2anyPromise = null; reject(new Error("heic2any load failed")); };
+      document.head.appendChild(s);
+    });
+  }
+  return heic2anyPromise;
+}
+
+async function decodeImageFile(file) {
   const url = URL.createObjectURL(file);
-  const img = await loadImageFromSrc(url);
+  try {
+    return await loadImageFromSrc(url);
+  } catch (err) {
+    URL.revokeObjectURL(url);
+    if (!isHeic(file)) throw err;
+  }
+  toast("HEIC を変換しています…");
+  const heic2any = await loadHeic2any();
+  const out = await heic2any({ blob: file, toType: "image/jpeg", quality: 0.92 });
+  // multi-image HEIC (bursts etc.) returns an array; use the first frame
+  const blob = Array.isArray(out) ? out[0] : out;
+  return loadImageFromSrc(URL.createObjectURL(blob));
+}
+
+async function addImageFile(file, dropClient) {
+  if (!isImageFile(file)) return;
+  let img;
+  try {
+    img = await decodeImageFile(file);
+  } catch (err) {
+    console.error(err);
+    toast(isHeic(file) ? "HEIC を読み込めませんでした（ネット接続が必要です）" : "画像を読み込めませんでした");
+    return;
+  }
   let pos = null;
   if (dropClient) pos = toCanvasCoords(dropClient.x, dropClient.y);
   addImage(img, pos);
@@ -630,9 +678,11 @@ function onWheel(e) {
   }
   e.preventDefault();
   wheelGesture();
-  const item = state.images[state.selected];
   const factor = e.deltaY < 0 ? 1.05 : 1 / 1.05;
-  item.scale = Math.max(0.05, Math.min(10, item.scale * factor));
+  for (const i of state.sel) {
+    const item = state.images[i];
+    if (item) item.scale = Math.max(0.05, Math.min(10, item.scale * factor));
+  }
   render();
 }
 
@@ -650,7 +700,7 @@ function onDragLeave(e) {
 async function onDrop(e) {
   e.preventDefault();
   stage.classList.remove("drop-active");
-  const files = [...(e.dataTransfer?.files || [])].filter(f => f.type.startsWith("image/"));
+  const files = [...(e.dataTransfer?.files || [])].filter(isImageFile);
   for (const f of files) {
     await addImageFile(f, { x: e.clientX, y: e.clientY });
   }
@@ -663,12 +713,14 @@ window.addEventListener("drop", onDrop);
 window.addEventListener("paste", async (e) => {
   const items = e.clipboardData?.items;
   if (!items) return;
+  // collect first: DataTransferItems become unusable after the first await
+  const files = [];
   for (const it of items) {
-    if (it.kind === "file" && it.type.startsWith("image/")) {
-      const file = it.getAsFile();
-      if (file) await addImageFile(file);
-    }
+    if (it.kind !== "file") continue;
+    const file = it.getAsFile();
+    if (file && isImageFile(file)) files.push(file);
   }
+  for (const f of files) await addImageFile(f);
 });
 
 /* ---------- File picker ---------- */
@@ -726,6 +778,44 @@ fsRange.addEventListener("input", () => {
   sliderGesture();
   state.frameSize = parseInt(fsRange.value, 10);
   fsVal.textContent = state.frameSize;
+  render();
+});
+
+/* size popover: scales every selected image relative to its size when opened */
+const popSize = document.getElementById("pop-size");
+const sizeBtn = document.getElementById("btn-size");
+const sizeRange = document.getElementById("size-range");
+const sizeVal = document.getElementById("size-val");
+let sizeBase = null; // Map<item, scale at popover open>
+function resetSizeSlider() {
+  sizeBase = new Map();
+  for (const i of state.sel) {
+    const im = state.images[i];
+    if (im) sizeBase.set(im, im.scale);
+  }
+  sizeRange.value = 100;
+  sizeVal.textContent = "100%";
+}
+sizeBtn.addEventListener("click", () => {
+  if (state.sel.length === 0) {
+    toast("先に画像を選択してください");
+    return;
+  }
+  resetSizeSlider();
+  togglePopover(popSize, sizeBtn);
+});
+sizeRange.addEventListener("input", () => {
+  if (!sizeBase) resetSizeSlider();
+  const pct = parseInt(sizeRange.value, 10);
+  sizeVal.textContent = pct + "%";
+  sliderGesture();
+  for (const i of state.sel) {
+    const im = state.images[i];
+    if (!im) continue;
+    // images added to the selection after opening scale from their current size
+    if (!sizeBase.has(im)) sizeBase.set(im, im.scale);
+    im.scale = Math.max(0.05, Math.min(10, sizeBase.get(im) * pct / 100));
+  }
   render();
 });
 
@@ -1050,8 +1140,10 @@ function togglePopover(pop, anchor) {
 }
 window.addEventListener("click", (e) => {
   if (e.target.closest(".popover") || e.target.closest("#frame-size") ||
+      e.target.closest("#btn-size") ||
       e.target.closest("#btn-bg") || e.target.closest("#btn-aspect")) return;
   document.querySelectorAll(".popover.show").forEach(p => p.classList.remove("show"));
+  sizeBase = null;
 });
 
 const popBg = document.getElementById("pop-bg");
